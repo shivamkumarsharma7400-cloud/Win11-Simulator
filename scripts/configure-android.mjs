@@ -25,7 +25,7 @@ let manifest = fs.readFileSync(manifestPath, 'utf8');
 
 if (!manifest.includes('android:screenOrientation=')) {
   manifest = manifest.replace(
-    /(<activity\b[^>]*android:name="\.MainActivity"[^>]*)(>)/,
+    /(<activity\b[^>]*android:name="[^"]*MainActivity"[^>]*)(>)/,
     '$1\n            android:screenOrientation="sensorLandscape"$2'
   );
 } else {

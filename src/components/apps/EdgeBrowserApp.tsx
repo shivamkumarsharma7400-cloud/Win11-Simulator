@@ -247,7 +247,67 @@ export const EdgeBrowserApp: React.FC<EdgeBrowserProps> = ({ initialUrl }) => {
     setSearchLoading(true);
     setSearchError('');
 
-    fetch('/api/search', {
+    const apiBase = ((import.meta as unknown as { env?: Record<string, string> }).env?.VITE_API_BASE_URL || '').replace(/\/$/, '');
+
+    const fetchStandaloneFallback = async (): Promise<SearchResponse> => {
+      const results: SearchResultItem[] = [];
+      const relatedQueries: string[] = [];
+      let overview = '';
+
+      try {
+        const wikiRes = await fetch(
+          `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(q)}&limit=8&namespace=0&format=json&origin=*`,
+          { signal: controller.signal }
+        );
+        if (wikiRes.ok) {
+          const data = (await wikiRes.json()) as [string, string[], string[], string[]];
+          const titles = Array.isArray(data?.[1]) ? data[1] : [];
+          const descs = Array.isArray(data?.[2]) ? data[2] : [];
+          const urls = Array.isArray(data?.[3]) ? data[3] : [];
+          titles.forEach((title, idx) => {
+            const url = urls[idx];
+            if (url && isSafeHttpUrl(url)) {
+              results.push({
+                title,
+                url,
+                domain: 'en.wikipedia.org',
+                snippet: descs[idx] || `Open ${title} on Wikipedia.`,
+              });
+            }
+          });
+        }
+      } catch {
+        // non-fatal
+      }
+
+      if (results.length > 0 && results[0].title) {
+        try {
+          const sumRes = await fetch(
+            `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(results[0].title)}`,
+            { signal: controller.signal }
+          );
+          if (sumRes.ok) {
+            const sumData = (await sumRes.json()) as { extract?: string };
+            if (sumData?.extract) overview = sumData.extract;
+          }
+        } catch {
+          // non-fatal
+        }
+      }
+
+      if (results.length === 0) {
+        results.push({
+          title: `Search "${q}" on Wikipedia`,
+          url: `https://en.m.wikipedia.org/w/index.php?search=${encodeURIComponent(q)}`,
+          domain: 'en.m.wikipedia.org',
+          snippet: `Open live results for "${q}" directly in Chrome.`,
+        });
+      }
+
+      return { query: q, overview, results, relatedQueries };
+    };
+
+    fetch(`${apiBase}/api/search`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -262,14 +322,8 @@ export const EdgeBrowserApp: React.FC<EdgeBrowserProps> = ({ initialUrl }) => {
         const body = contentType.includes('application/json')
           ? await res.json().catch(() => null)
           : null;
-        if (!res.ok) {
-          throw new Error(
-            (body && typeof body.error === 'string' && body.error) ||
-              'Google Search request failed.'
-          );
-        }
-        if (!body || typeof body !== 'object') {
-          throw new Error('Unexpected search server response.');
+        if (!res.ok || !body || typeof body !== 'object') {
+          return fetchStandaloneFallback();
         }
         const normalized: SearchResponse = {
           query: typeof body.query === 'string' ? body.query : q,
@@ -287,6 +341,10 @@ export const EdgeBrowserApp: React.FC<EdgeBrowserProps> = ({ initialUrl }) => {
             : [],
         };
         return normalized;
+      })
+      .catch(async (err) => {
+        if (err?.name === 'AbortError') throw err;
+        return fetchStandaloneFallback();
       })
       .then((data) => {
         searchCacheRef.current.set(cacheKey, { ts: Date.now(), data });

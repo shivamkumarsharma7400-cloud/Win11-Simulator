@@ -1,0 +1,12 @@
+{
+  "appId": "com.win11sim.mobile",
+  "appName": "Windows 11",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": true,
+    "backgroundColor": "#000000"
+  }
+}

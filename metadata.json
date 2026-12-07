@@ -1,0 +1,6 @@
+{
+  "name": "Win11 Mobile & Desktop Simulator",
+  "description": "A complete interactive Windows 11 desktop simulator engineered for both mobile touchscreens and desktop displays, featuring authentic Fluent Design, virtual touchpad, filesystem, and native apps.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

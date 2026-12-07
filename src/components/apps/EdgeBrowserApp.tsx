@@ -9,12 +9,7 @@ import {
   Search,
   Globe,
   Lock,
-  Star,
-  BookOpen,
-  Layout,
   Sparkles,
-  Copy,
-  Check,
   AlertCircle,
 } from 'lucide-react';
 
@@ -25,6 +20,7 @@ interface SearchResultItem {
   url: string;
   domain: string;
   snippet: string;
+  publishedAt?: string;
 }
 
 interface SearchResponse {
@@ -32,15 +28,6 @@ interface SearchResponse {
   overview: string;
   results: SearchResultItem[];
   relatedQueries: string[];
-  notice?: string;
-}
-
-interface PageReaderResponse {
-  url: string;
-  domain: string;
-  title: string;
-  content: string;
-  notice?: string;
 }
 
 interface BrowserTab {
@@ -50,33 +37,17 @@ interface BrowserTab {
   searchTab: SearchTabKind;
   history: string[];
   historyIndex: number;
-  pageTitleHint?: string;
-}
-
-interface Bookmark {
-  id: string;
-  label: string;
-  url: string;
 }
 
 interface EdgeBrowserProps {
   initialUrl?: string;
 }
 
-const DEFAULT_BOOKMARKS: Bookmark[] = [
-  { id: 'bm-google', label: 'Google', url: 'chrome://newtab' },
-  { id: 'bm-news', label: 'India News', url: 'google://latest India news today' },
-  { id: 'bm-cricket', label: 'Cricket Scores', url: 'google://live cricket match score today' },
-  { id: 'bm-wiki', label: 'Wikipedia', url: 'https://en.m.wikipedia.org' },
-  { id: 'bm-tech', label: 'Tech News', url: 'google://latest technology news' },
-  { id: 'bm-weather', label: 'Weather', url: 'google://weather in New Delhi today' },
-];
-
 const SHORTCUTS = [
   { label: 'YouTube', color: '#FF0000', letter: 'Y', target: 'google://YouTube trending videos' },
   { label: 'Wikipedia', color: '#3366CC', letter: 'W', target: 'https://en.m.wikipedia.org' },
   { label: 'India News', color: '#1A73E8', letter: 'N', target: 'google://India top headlines today' },
-  { label: 'Cricket', color: '#188038', letter: 'C', target: 'google://live cricket scores' },
+  { label: 'Cricket', color: '#188038', letter: 'C', target: 'google://live cricket scores today' },
   { label: 'GitHub', color: '#24292F', letter: 'G', target: 'google://GitHub trending repositories' },
   { label: 'Weather', color: '#F29900', letter: '☀', target: 'google://weather forecast today' },
   { label: 'Maps', color: '#34A853', letter: 'M', target: 'https://www.openstreetmap.org/export/embed.html' },
@@ -168,21 +139,12 @@ export const EdgeBrowserApp: React.FC<EdgeBrowserProps> = ({ initialUrl }) => {
   const [resultsQuery, setResultsQuery] = useState(() =>
     startUrl.startsWith('google://') ? startUrl.slice('google://'.length) : ''
   );
-  const [bookmarks, setBookmarks] = useState<Bookmark[]>(DEFAULT_BOOKMARKS);
 
-  // Live Google Search cache & state
-  const searchCacheRef = useRef<Map<string, SearchResponse>>(new Map());
+  // Live Google Search state (short 60s client cache so results stay fresh)
+  const searchCacheRef = useRef<Map<string, { ts: number; data: SearchResponse }>>(new Map());
   const [searchData, setSearchData] = useState<SearchResponse | null>(null);
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState('');
-
-  // Live Page Reader cache & state
-  const pageCacheRef = useRef<Map<string, PageReaderResponse>>(new Map());
-  const [pageData, setPageData] = useState<PageReaderResponse | null>(null);
-  const [pageLoading, setPageLoading] = useState(false);
-  const [pageError, setPageError] = useState('');
-  const [pageViewMode, setPageViewMode] = useState<'reader' | 'frame'>('reader');
-  const [copiedUrl, setCopiedUrl] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
 
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
@@ -190,7 +152,7 @@ export const EdgeBrowserApp: React.FC<EdgeBrowserProps> = ({ initialUrl }) => {
   const updateActiveTab = (
     nextUrl: string,
     nextTitle: string,
-    options?: { pushHistory?: boolean; searchTab?: SearchTabKind; pageTitleHint?: string }
+    options?: { pushHistory?: boolean; searchTab?: SearchTabKind }
   ) => {
     const pushHistory = options?.pushHistory !== false;
     setTabs((prev) =>
@@ -204,7 +166,6 @@ export const EdgeBrowserApp: React.FC<EdgeBrowserProps> = ({ initialUrl }) => {
           url: nextUrl,
           title: nextTitle,
           searchTab: options?.searchTab ?? tab.searchTab,
-          pageTitleHint: options?.pageTitleHint,
           history: nextHistory,
           historyIndex: pushHistory ? nextHistory.length - 1 : tab.historyIndex,
         };
@@ -232,7 +193,7 @@ export const EdgeBrowserApp: React.FC<EdgeBrowserProps> = ({ initialUrl }) => {
       return;
     }
 
-    // Parse pasted google search URLs cleanly
+    // Parse pasted Google search URLs cleanly
     if (/^https?:\/\/(www\.)?google\.[a-z.]+\/search/i.test(trimmed)) {
       try {
         const parsed = new URL(trimmed);
@@ -257,11 +218,7 @@ export const EdgeBrowserApp: React.FC<EdgeBrowserProps> = ({ initialUrl }) => {
         return;
       }
       const host = normalized.replace(/^https?:\/\//, '').split('/')[0];
-      // Embeddable well-known interactive pages default to frame; other sites default to fast Reader View
-      const preferFrame =
-        host.includes('wikipedia.org') || host.includes('openstreetmap.org');
-      setPageViewMode(preferFrame ? 'frame' : 'reader');
-      updateActiveTab(normalized, titleHint || host, { pageTitleHint: titleHint });
+      updateActiveTab(normalized, titleHint || host);
     } else {
       updateActiveTab(`google://${trimmed}`, `${trimmed} - Google Search`, {
         searchTab: searchTabOverride ?? 'all',
@@ -269,133 +226,81 @@ export const EdgeBrowserApp: React.FC<EdgeBrowserProps> = ({ initialUrl }) => {
     }
   };
 
-  // Sync Omnibox & trigger live Google Search / Page Reader on URL change
+  // Sync Omnibox & fetch live Google Search results on query change
   useEffect(() => {
     setOmnibox(formatDisplayAddress(activeTab.url));
 
-    if (activeTab.url.startsWith('google://')) {
-      const q = activeTab.url.slice('google://'.length);
-      setResultsQuery(q);
-      const cacheKey = `${activeTab.searchTab}::${q.toLowerCase()}`;
-      const cached = reloadTick === 0 ? searchCacheRef.current.get(cacheKey) : undefined;
-      if (cached) {
-        setSearchData(cached);
-        setSearchError('');
-        setSearchLoading(false);
-        return;
-      }
+    if (!activeTab.url.startsWith('google://')) return;
 
-      const controller = new AbortController();
-      setSearchLoading(true);
+    const q = activeTab.url.slice('google://'.length);
+    setResultsQuery(q);
+    const cacheKey = `${activeTab.searchTab}::${q.toLowerCase()}`;
+    const cachedEntry = reloadTick === 0 ? searchCacheRef.current.get(cacheKey) : undefined;
+    if (cachedEntry && Date.now() - cachedEntry.ts < 60_000) {
+      setSearchData(cachedEntry.data);
       setSearchError('');
-
-      fetch('/api/search', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: q, tab: activeTab.searchTab }),
-        signal: controller.signal,
-      })
-        .then(async (res) => {
-          const contentType = res.headers.get('content-type') || '';
-          const body = contentType.includes('application/json')
-            ? await res.json().catch(() => null)
-            : null;
-          if (!res.ok) {
-            throw new Error(
-              (body && typeof body.error === 'string' && body.error) ||
-                'Google Search request failed.'
-            );
-          }
-          if (!body || typeof body !== 'object') {
-            throw new Error('Unexpected search server response.');
-          }
-          const normalized: SearchResponse = {
-            query: typeof body.query === 'string' ? body.query : q,
-            overview: typeof body.overview === 'string' ? body.overview : '',
-            results: Array.isArray(body.results)
-              ? body.results.filter(
-                  (item: unknown): item is SearchResultItem =>
-                    Boolean(item) &&
-                    typeof (item as SearchResultItem).url === 'string' &&
-                    typeof (item as SearchResultItem).title === 'string'
-                )
-              : [],
-            relatedQueries: Array.isArray(body.relatedQueries)
-              ? body.relatedQueries.filter((x: unknown): x is string => typeof x === 'string')
-              : [],
-            notice: typeof body.notice === 'string' ? body.notice : undefined,
-          };
-          return normalized;
-        })
-        .then((data) => {
-          searchCacheRef.current.set(cacheKey, data);
-          setSearchData(data);
-        })
-        .catch((err) => {
-          if (err?.name === 'AbortError') return;
-          setSearchData(null);
-          setSearchError(err?.message || 'Unable to load Google Search results right now.');
-        })
-        .finally(() => setSearchLoading(false));
-
-      return () => controller.abort();
+      setSearchLoading(false);
+      return;
     }
 
-    if (isSafeHttpUrl(activeTab.url) && pageViewMode === 'reader') {
-      const cached = reloadTick === 0 ? pageCacheRef.current.get(activeTab.url) : undefined;
-      if (cached) {
-        setPageData(cached);
-        setPageError('');
-        setPageLoading(false);
-        return;
-      }
+    const controller = new AbortController();
+    setSearchLoading(true);
+    setSearchError('');
 
-      const controller = new AbortController();
-      setPageLoading(true);
-      setPageError('');
-
-      fetch('/api/page', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: activeTab.url, title: activeTab.pageTitleHint }),
-        signal: controller.signal,
+    fetch('/api/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        query: q,
+        tab: activeTab.searchTab,
+        forceRefresh: reloadTick > 0,
+      }),
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        const contentType = res.headers.get('content-type') || '';
+        const body = contentType.includes('application/json')
+          ? await res.json().catch(() => null)
+          : null;
+        if (!res.ok) {
+          throw new Error(
+            (body && typeof body.error === 'string' && body.error) ||
+              'Google Search request failed.'
+          );
+        }
+        if (!body || typeof body !== 'object') {
+          throw new Error('Unexpected search server response.');
+        }
+        const normalized: SearchResponse = {
+          query: typeof body.query === 'string' ? body.query : q,
+          overview: typeof body.overview === 'string' ? body.overview : '',
+          results: Array.isArray(body.results)
+            ? body.results.filter(
+                (item: unknown): item is SearchResultItem =>
+                  Boolean(item) &&
+                  typeof (item as SearchResultItem).url === 'string' &&
+                  typeof (item as SearchResultItem).title === 'string'
+              )
+            : [],
+          relatedQueries: Array.isArray(body.relatedQueries)
+            ? body.relatedQueries.filter((x: unknown): x is string => typeof x === 'string')
+            : [],
+        };
+        return normalized;
       })
-        .then(async (res) => {
-          const contentType = res.headers.get('content-type') || '';
-          const body = contentType.includes('application/json')
-            ? await res.json().catch(() => null)
-            : null;
-          if (!res.ok) {
-            throw new Error(
-              (body && typeof body.error === 'string' && body.error) || 'Could not load webpage.'
-            );
-          }
-          if (!body || typeof body !== 'object') {
-            throw new Error('Unexpected webpage reader response.');
-          }
-          const normalized: PageReaderResponse = {
-            url: typeof body.url === 'string' ? body.url : activeTab.url,
-            domain: typeof body.domain === 'string' ? body.domain : activeTab.title,
-            title: typeof body.title === 'string' ? body.title : activeTab.title,
-            content: typeof body.content === 'string' ? body.content : '',
-            notice: typeof body.notice === 'string' ? body.notice : undefined,
-          };
-          return normalized;
-        })
-        .then((data) => {
-          pageCacheRef.current.set(activeTab.url, data);
-          setPageData(data);
-        })
-        .catch((err) => {
-          if (err?.name === 'AbortError') return;
-          setPageData(null);
-          setPageError(err?.message || 'Unable to load webpage reader view.');
-        })
-        .finally(() => setPageLoading(false));
+      .then((data) => {
+        searchCacheRef.current.set(cacheKey, { ts: Date.now(), data });
+        setSearchData(data);
+      })
+      .catch((err) => {
+        if (err?.name === 'AbortError') return;
+        setSearchData(null);
+        setSearchError(err?.message || 'Unable to load Google Search results right now.');
+      })
+      .finally(() => setSearchLoading(false));
 
-      return () => controller.abort();
-    }
-  }, [activeTab.id, activeTab.url, activeTab.searchTab, pageViewMode, reloadTick]);
+    return () => controller.abort();
+  }, [activeTab.id, activeTab.url, activeTab.searchTab, reloadTick]);
 
   const goBack = () => {
     if (activeTab.historyIndex <= 0) return;
@@ -462,26 +367,11 @@ export const EdgeBrowserApp: React.FC<EdgeBrowserProps> = ({ initialUrl }) => {
     if (activeTabId === id) setActiveTabId(remaining[remaining.length - 1].id);
   };
 
-  const isBookmarked = bookmarks.some((b) => b.url === activeTab.url);
-  const toggleBookmark = () => {
-    if (activeTab.url === 'chrome://newtab') return;
-    if (isBookmarked) {
-      setBookmarks((prev) => prev.filter((b) => b.url !== activeTab.url));
-    } else {
-      setBookmarks((prev) => [
-        ...prev,
-        {
-          id: `bm_${Date.now()}`,
-          label: activeTab.title.replace(' - Google Search', '').slice(0, 18),
-          url: activeTab.url,
-        },
-      ]);
-    }
-  };
+  const isLiveUrl = isSafeHttpUrl(activeTab.url);
 
   return (
     <div className="flex h-full flex-col bg-white dark:bg-[#202124] text-[#202124] dark:text-[#e8eaed]">
-      {/* Authentic Google Chrome Tab Strip */}
+      {/* Google Chrome Tab Strip */}
       <div className="flex items-end gap-1 overflow-x-auto no-scrollbar bg-[#dee1e6] dark:bg-[#202124] px-2 pt-1.5">
         {tabs.map((tab) => {
           const isActive = tab.id === activeTab.id;
@@ -529,7 +419,7 @@ export const EdgeBrowserApp: React.FC<EdgeBrowserProps> = ({ initialUrl }) => {
         </button>
       </div>
 
-      {/* Authentic Chrome Omnibox Navigation Bar */}
+      {/* Chrome Omnibox Navigation Bar */}
       <div className="flex items-center gap-1.5 border-b border-[#dadce0] dark:border-[#3c4043] bg-white dark:bg-[#35363a] px-2.5 py-1.5">
         <button
           type="button"
@@ -555,7 +445,7 @@ export const EdgeBrowserApp: React.FC<EdgeBrowserProps> = ({ initialUrl }) => {
           aria-label="Reload"
           className="flex h-7 w-7 items-center justify-center rounded-full hover:bg-black/6 dark:hover:bg-white/10"
         >
-          <RotateCw className={`w-3.5 h-3.5 ${searchLoading || pageLoading ? 'animate-spin' : ''}`} />
+          <RotateCw className={`w-3.5 h-3.5 ${searchLoading ? 'animate-spin' : ''}`} />
         </button>
         <button
           type="button"
@@ -586,39 +476,18 @@ export const EdgeBrowserApp: React.FC<EdgeBrowserProps> = ({ initialUrl }) => {
             placeholder="Search Google or type a URL"
             className="w-full bg-transparent outline-none placeholder:text-[#5f6368] dark:placeholder:text-[#9aa0a6]"
           />
-          {activeTab.url !== 'chrome://newtab' && (
-            <button
-              type="button"
-              onClick={toggleBookmark}
-              title={isBookmarked ? 'Remove bookmark' : 'Bookmark this tab'}
-              className="shrink-0 text-[#5f6368] dark:text-[#9aa0a6] hover:text-[#1a73e8]"
-            >
-              <Star className={`w-3.5 h-3.5 ${isBookmarked ? 'fill-[#1a73e8] text-[#1a73e8]' : ''}`} />
-            </button>
-          )}
         </form>
       </div>
 
-      {/* Chrome Bookmarks Bar */}
-      <div className="flex items-center gap-1 overflow-x-auto no-scrollbar border-b border-[#dadce0] dark:border-[#3c4043] bg-white dark:bg-[#35363a] px-3 py-1 text-[11.5px]">
-        {bookmarks.map((bm) => (
-          <button
-            key={bm.id}
-            type="button"
-            onClick={() => navigate(bm.url, bm.label)}
-            className="flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[#3c4043] dark:text-[#e8eaed] hover:bg-black/6 dark:hover:bg-white/10 whitespace-nowrap transition-colors"
-          >
-            <Globe className="w-3 h-3 text-[#1a73e8] dark:text-[#8ab4f8]" />
-            <span>{bm.label}</span>
-          </button>
-        ))}
-      </div>
-
       {/* Browser Viewport */}
-      <div className="win-scroll flex-1 overflow-y-auto bg-white dark:bg-[#202124]">
-        {/* 1. AUTHENTIC GOOGLE HOMEPAGE */}
+      <div
+        className={`flex-1 min-h-0 bg-white dark:bg-[#202124] ${
+          isLiveUrl ? 'overflow-hidden' : 'win-scroll overflow-y-auto'
+        }`}
+      >
+        {/* 1. GOOGLE HOMEPAGE */}
         {activeTab.url === 'chrome://newtab' && (
-          <div className="mx-auto flex max-w-[640px] flex-col items-center px-6 pt-10 pb-8">
+          <div className="mx-auto flex max-w-[640px] flex-col items-center px-6 pt-12 pb-8">
             <GoogleLogo size="lg" />
 
             <form
@@ -696,7 +565,7 @@ export const EdgeBrowserApp: React.FC<EdgeBrowserProps> = ({ initialUrl }) => {
           </div>
         )}
 
-        {/* 2. AUTHENTIC LIVE GOOGLE SEARCH RESULTS PAGE */}
+        {/* 2. LIVE GOOGLE SEARCH RESULTS PAGE */}
         {activeTab.url.startsWith('google://') && (
           <div className="min-h-full">
             {/* Google Search Sticky Header */}
@@ -779,13 +648,7 @@ export const EdgeBrowserApp: React.FC<EdgeBrowserProps> = ({ initialUrl }) => {
             <div className="max-w-[740px] px-5 sm:pl-[114px] py-5 space-y-5">
               {searchLoading && (
                 <div className="space-y-4 animate-pulse">
-                  <div className="rounded-2xl bg-[#f1f3f4] dark:bg-[#303134] p-5 space-y-2.5">
-                    <div className="h-3.5 w-28 rounded bg-slate-300 dark:bg-slate-600" />
-                    <div className="h-3 w-full rounded bg-slate-200 dark:bg-slate-700" />
-                    <div className="h-3 w-5/6 rounded bg-slate-200 dark:bg-slate-700" />
-                    <div className="h-3 w-2/3 rounded bg-slate-200 dark:bg-slate-700" />
-                  </div>
-                  {[1, 2, 3].map((n) => (
+                  {[1, 2, 3, 4].map((n) => (
                     <div key={n} className="space-y-1.5">
                       <div className="h-3 w-40 rounded bg-slate-200 dark:bg-slate-700" />
                       <div className="h-4 w-72 rounded bg-sky-200/70 dark:bg-sky-900/60" />
@@ -813,13 +676,7 @@ export const EdgeBrowserApp: React.FC<EdgeBrowserProps> = ({ initialUrl }) => {
 
               {!searchLoading && !searchError && searchData && (
                 <>
-                  {searchData.notice && (
-                    <div className="rounded-xl border border-[#dadce0] dark:border-[#3c4043] bg-[#f8f9fa] dark:bg-[#28292c] px-3.5 py-2.5 text-[11.5px] text-[#5f6368] dark:text-[#9aa0a6]">
-                      {searchData.notice}
-                    </div>
-                  )}
-
-                  {/* Google AI Overview Card */}
+                  {/* Google Overview Card (only when available) */}
                   {searchData.overview && (
                     <section className="rounded-2xl border border-[#d2e3fc] dark:border-[#3c4043] bg-[#f8fbff] dark:bg-[#28292c] p-4 sm:p-5">
                       <div className="mb-2.5 flex items-center gap-2 text-xs font-semibold text-[#1a73e8] dark:text-[#8ab4f8]">
@@ -830,7 +687,7 @@ export const EdgeBrowserApp: React.FC<EdgeBrowserProps> = ({ initialUrl }) => {
                     </section>
                   )}
 
-                  {/* Grounded Web Results */}
+                  {/* Live Web Search Results */}
                   <div className="space-y-5">
                     {(Array.isArray(searchData.results) ? searchData.results : []).map((item, idx) => (
                       <article key={`${item.url}_${idx}`} className="group">
@@ -857,6 +714,11 @@ export const EdgeBrowserApp: React.FC<EdgeBrowserProps> = ({ initialUrl }) => {
                           </h3>
                         </button>
                         <p className="mt-1 text-[13px] leading-relaxed text-[#4d5156] dark:text-[#bdc1c6]">
+                          {item.publishedAt && (
+                            <span className="text-[#70757a] dark:text-[#9aa0a6]">
+                              {item.publishedAt} —{' '}
+                            </span>
+                          )}
                           {item.snippet}
                         </p>
                       </article>
@@ -900,101 +762,15 @@ export const EdgeBrowserApp: React.FC<EdgeBrowserProps> = ({ initialUrl }) => {
           </div>
         )}
 
-        {/* 3. BUILT-IN WEBPAGE VIEWER (READER VIEW + LIVE FRAME TOGGLE) */}
-        {isSafeHttpUrl(activeTab.url) && (
-          <div className="flex h-full flex-col">
-            <div className="flex items-center justify-between gap-2 border-b border-[#dadce0] dark:border-[#3c4043] bg-[#f8f9fa] dark:bg-[#292a2d] px-4 py-1.5 text-[11.5px]">
-              <div className="flex items-center gap-1 rounded-md bg-black/5 dark:bg-white/8 p-0.5">
-                <button
-                  type="button"
-                  onClick={() => setPageViewMode('reader')}
-                  className={`flex items-center gap-1 rounded px-2.5 py-1 font-medium ${
-                    pageViewMode === 'reader'
-                      ? 'bg-white dark:bg-[#3c4043] text-[#1a73e8] dark:text-[#8ab4f8] shadow-2xs'
-                      : 'text-[#5f6368] dark:text-[#9aa0a6]'
-                  }`}
-                >
-                  <BookOpen className="w-3 h-3" />
-                  <span>Fast Reader View</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPageViewMode('frame')}
-                  className={`flex items-center gap-1 rounded px-2.5 py-1 font-medium ${
-                    pageViewMode === 'frame'
-                      ? 'bg-white dark:bg-[#3c4043] text-[#1a73e8] dark:text-[#8ab4f8] shadow-2xs'
-                      : 'text-[#5f6368] dark:text-[#9aa0a6]'
-                  }`}
-                >
-                  <Layout className="w-3 h-3" />
-                  <span>Live Web Frame</span>
-                </button>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => {
-                  navigator.clipboard?.writeText(activeTab.url).catch(() => {});
-                  setCopiedUrl(true);
-                  window.setTimeout(() => setCopiedUrl(false), 1500);
-                }}
-                className="flex items-center gap-1 rounded px-2 py-1 text-[#5f6368] dark:text-[#9aa0a6] hover:bg-black/6 dark:hover:bg-white/10"
-              >
-                {copiedUrl ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
-                <span>{copiedUrl ? 'Copied' : 'Copy URL'}</span>
-              </button>
-            </div>
-
-            {pageViewMode === 'frame' ? (
-              <iframe
-                src={activeTab.url}
-                title={activeTab.title}
-                sandbox="allow-scripts allow-same-origin allow-forms"
-                className="flex-1 w-full border-0 bg-white"
-              />
-            ) : (
-              <div className="win-scroll flex-1 overflow-y-auto px-6 py-6">
-                <div className="mx-auto max-w-[700px]">
-                  {pageLoading && (
-                    <div className="space-y-3 animate-pulse">
-                      <div className="h-6 w-2/3 rounded bg-slate-200 dark:bg-slate-700" />
-                      <div className="h-3 w-48 rounded bg-slate-200 dark:bg-slate-700" />
-                      <div className="pt-3 space-y-2">
-                        <div className="h-3.5 w-full rounded bg-slate-200 dark:bg-slate-700" />
-                        <div className="h-3.5 w-5/6 rounded bg-slate-200 dark:bg-slate-700" />
-                        <div className="h-3.5 w-4/5 rounded bg-slate-200 dark:bg-slate-700" />
-                      </div>
-                    </div>
-                  )}
-
-                  {!pageLoading && pageError && (
-                    <div className="rounded-xl border border-amber-300 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 p-4 text-xs space-y-2">
-                      <p>{pageError}</p>
-                      <button
-                        type="button"
-                        onClick={() => navigate(`google://${activeTab.title}`)}
-                        className="rounded-md bg-[#1a73e8] px-3 py-1.5 font-medium text-white"
-                      >
-                        Search &quot;{activeTab.title}&quot; on Google
-                      </button>
-                    </div>
-                  )}
-
-                  {!pageLoading && !pageError && pageData && (
-                    <article>
-                      <div className="text-xs text-[#5f6368] dark:text-[#9aa0a6] mb-1">
-                        {pageData.domain} · Chrome Reader View
-                      </div>
-                      <h1 className="font-display text-2xl font-bold mb-4 text-[#202124] dark:text-white">
-                        {pageData.title}
-                      </h1>
-                      {renderFormattedText(pageData.content)}
-                    </article>
-                  )}
-                </div>
-              </div>
-            )}
-          </div>
+        {/* 3. DIRECT LIVE URL FRAME (NO READER VIEW) */}
+        {isLiveUrl && (
+          <iframe
+            key={`${activeTab.url}_${reloadTick}`}
+            src={activeTab.url}
+            title={activeTab.title}
+            sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+            className="h-full w-full border-0 bg-white"
+          />
         )}
       </div>
     </div>

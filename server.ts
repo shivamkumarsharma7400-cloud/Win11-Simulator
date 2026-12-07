@@ -52,8 +52,9 @@ function isSafePublicHttpUrl(rawUrl: string): boolean {
   }
 }
 
-function decodeHtmlEntities(input: string): string {
+function decodeXmlAndHtml(input: string): string {
   return input
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
     .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
@@ -68,7 +69,8 @@ function decodeHtmlEntities(input: string): string {
 }
 
 function stripTagsToText(html: string): string {
-  return decodeHtmlEntities(html.replace(/<[^>]+>/g, ' '))
+  return decodeXmlAndHtml(html)
+    .replace(/<[^>]+>/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -87,6 +89,7 @@ interface SearchSource {
   url: string;
   domain: string;
   snippet: string;
+  publishedAt?: string;
 }
 
 interface SearchPayload {
@@ -94,22 +97,12 @@ interface SearchPayload {
   overview: string;
   results: SearchSource[];
   relatedQueries: string[];
-  notice?: string;
 }
 
-interface PagePayload {
-  url: string;
-  domain: string;
-  title: string;
-  content: string;
-  notice?: string;
-}
-
-// Simple bounded in-memory TTL cache to reduce redundant upstream API calls
-const CACHE_TTL_MS = 5 * 60 * 1000;
+// Short TTL cache (90s) so live news & current queries always stay fresh
+const CACHE_TTL_MS = 90 * 1000;
 const MAX_CACHE_ENTRIES = 80;
 const searchServerCache = new Map<string, { expiresAt: number; data: SearchPayload }>();
-const pageServerCache = new Map<string, { expiresAt: number; data: PagePayload }>();
 
 function getCached<T>(cache: Map<string, { expiresAt: number; data: T }>, key: string): T | null {
   const entry = cache.get(key);
@@ -137,14 +130,32 @@ function extractDomain(url: string): string {
   }
 }
 
-function unwrapSearchRedirectUrl(rawHref: string): string {
-  const cleaned = decodeHtmlEntities(rawHref).trim();
+function formatPublishedLabel(rawDate?: string): string | undefined {
+  if (!rawDate) return undefined;
+  const parsed = Date.parse(rawDate);
+  if (Number.isNaN(parsed)) return undefined;
+  const diffMs = Date.now() - parsed;
+  if (diffMs < 0) {
+    return new Date(parsed).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+  }
+  const mins = Math.floor(diffMs / 60000);
+  if (mins < 60) return `${Math.max(1, mins)} min ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs} hour${hrs === 1 ? '' : 's'} ago`;
+  const days = Math.floor(hrs / 24);
+  if (days < 7) return `${days} day${days === 1 ? '' : 's'} ago`;
+  return new Date(parsed).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+function unwrapFeedUrl(rawHref: string): string {
+  const cleaned = decodeXmlAndHtml(rawHref).trim();
   const withProto = cleaned.startsWith('//') ? `https:${cleaned}` : cleaned;
   try {
     const parsed = new URL(withProto);
-    const uddg = parsed.searchParams.get('uddg');
-    if (uddg && isSafePublicHttpUrl(uddg)) {
-      return uddg;
+    // Bing News redirect links carry the real destination in ?url=
+    const realUrl = parsed.searchParams.get('url') || parsed.searchParams.get('uddg');
+    if (realUrl && isSafePublicHttpUrl(realUrl)) {
+      return realUrl;
     }
   } catch {
     // ignore
@@ -152,135 +163,145 @@ function unwrapSearchRedirectUrl(rawHref: string): string {
   return withProto;
 }
 
-async function fetchLiveWebSearchFallback(
+function extractTag(block: string, tagName: string): string {
+  const re = new RegExp(`<${tagName}[^>]*>([\\s\\S]*?)<\\/${tagName}>`, 'i');
+  const match = block.match(re);
+  return match ? match[1] : '';
+}
+
+function parseRssItems(xml: string, limit = 10): SearchSource[] {
+  const items: SearchSource[] = [];
+  const itemRe = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
+  let m: RegExpExecArray | null;
+
+  while ((m = itemRe.exec(xml)) !== null && items.length < limit) {
+    const block = m[1];
+    const title = stripTagsToText(extractTag(block, 'title'));
+    const rawLink = decodeXmlAndHtml(extractTag(block, 'link')).trim();
+    const url = unwrapFeedUrl(rawLink);
+    const description = stripTagsToText(extractTag(block, 'description'));
+    const pubDate = stripTagsToText(extractTag(block, 'pubDate'));
+    const sourceTag = stripTagsToText(extractTag(block, 'News:Source') || extractTag(block, 'source'));
+
+    if (!title || !url || !isSafePublicHttpUrl(url)) continue;
+
+    const domain = extractDomain(url);
+    items.push({
+      title,
+      url,
+      domain: sourceTag && domain.includes('news.google.com') ? sourceTag : domain,
+      snippet: description || title,
+      publishedAt: formatPublishedLabel(pubDate),
+    });
+  }
+
+  return items;
+}
+
+const BROWSER_HEADERS = {
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36',
+};
+
+async function fetchRssFeed(url: string, timeoutMs = 6000, limit = 10): Promise<SearchSource[]> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { headers: BROWSER_HEADERS, signal: controller.signal });
+      if (!res.ok) continue;
+      const xml = await res.text();
+      const parsed = parseRssItems(xml, limit);
+      if (parsed.length > 0) return parsed;
+    } catch {
+      // retry once
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return [];
+}
+
+async function fetchLiveRealTimeWebSearch(
   rawQuery: string,
   tab: string
-): Promise<{ overview: string; results: SearchSource[]; relatedQueries: string[] }> {
+): Promise<{ results: SearchSource[]; relatedQueries: string[] }> {
   const effectiveQuery =
+    tab === 'videos'
+      ? `${rawQuery} video youtube`
+      : tab === 'shopping'
+        ? `${rawQuery} price buy online`
+        : rawQuery;
+
+  const isNewsIntent =
+    tab === 'news' ||
+    /\b(news|today|latest|live|score|weather|update|breaking|price|2025|2026|current|now|match)\b/i.test(
+      rawQuery
+    );
+
+  // Query fresh real-time Bing Web RSS + Bing News RSS + Google News RSS + Google Suggest in parallel
+  const [bingWeb, bingNews, gNews, suggestRes] = await Promise.all([
     tab === 'news'
-      ? `${rawQuery} news`
-      : tab === 'videos'
-        ? `${rawQuery} video`
-        : tab === 'shopping'
-          ? `${rawQuery} buy price`
-          : rawQuery;
+      ? Promise.resolve<SearchSource[]>([])
+      : fetchRssFeed(
+          `https://www.bing.com/search?q=${encodeURIComponent(effectiveQuery)}&format=rss`,
+          6000,
+          10
+        ),
+    isNewsIntent || tab === 'all'
+      ? fetchRssFeed(
+          `https://www.bing.com/news/search?q=${encodeURIComponent(rawQuery)}&format=rss`,
+          6000,
+          tab === 'news' ? 10 : 4
+        )
+      : Promise.resolve<SearchSource[]>([]),
+    isNewsIntent
+      ? fetchRssFeed(
+          `https://news.google.com/rss/search?q=${encodeURIComponent(rawQuery)}&hl=en-IN&gl=IN&ceid=IN:en`,
+          5500,
+          tab === 'news' ? 10 : 4
+        )
+      : Promise.resolve<SearchSource[]>([]),
+    fetch(
+      `https://suggestqueries.google.com/complete/search?client=firefox&q=${encodeURIComponent(rawQuery)}`,
+      { headers: BROWSER_HEADERS }
+    )
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null),
+  ]);
 
-  const results: SearchSource[] = [];
+  const merged: SearchSource[] = [];
   const seenUrls = new Set<string>();
-  let overview = '';
-  const relatedQueries: string[] = [];
-
-  // 1. Live DuckDuckGo HTML web search
-  try {
-    const ddgController = new AbortController();
-    const ddgTimer = setTimeout(() => ddgController.abort(), 7000);
-    const ddgRes = await fetch(
-      `https://html.duckduckgo.com/html/?q=${encodeURIComponent(effectiveQuery)}`,
-      {
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-          Accept: 'text/html,application/xhtml+xml',
-          'Accept-Language': 'en-US,en;q=0.9',
-        },
-        signal: ddgController.signal,
-      }
-    );
-    clearTimeout(ddgTimer);
-
-    if (ddgRes.ok) {
-      const html = await ddgRes.text();
-      const titleLinkRe =
-        /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
-      const snippetRe = /<(?:a|div)[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div)>/gi;
-
-      const links: Array<{ url: string; title: string }> = [];
-      let m: RegExpExecArray | null;
-      while ((m = titleLinkRe.exec(html)) !== null && links.length < 10) {
-        const unwrapped = unwrapSearchRedirectUrl(m[1]);
-        const title = stripTagsToText(m[2]);
-        if (title && isSafePublicHttpUrl(unwrapped) && !seenUrls.has(unwrapped)) {
-          seenUrls.add(unwrapped);
-          links.push({ url: unwrapped, title });
-        }
-      }
-
-      const snippets: string[] = [];
-      let s: RegExpExecArray | null;
-      while ((s = snippetRe.exec(html)) !== null && snippets.length < 10) {
-        snippets.push(stripTagsToText(s[1]));
-      }
-
-      links.forEach((link, idx) => {
-        const domain = extractDomain(link.url);
-        results.push({
-          title: link.title,
-          url: link.url,
-          domain,
-          snippet:
-            snippets[idx] || `Live web result from ${domain} for "${rawQuery}".`,
-        });
-      });
+  const addItems = (list: SearchSource[]) => {
+    for (const item of list) {
+      const normUrl = item.url.replace(/\/$/, '').toLowerCase();
+      if (seenUrls.has(normUrl)) continue;
+      seenUrls.add(normUrl);
+      merged.push(item);
     }
-  } catch (err) {
-    console.error('DuckDuckGo HTML fallback error:', err);
+  };
+
+  if (tab === 'news') {
+    addItems(bingNews);
+    addItems(gNews);
+  } else if (isNewsIntent) {
+    // Prioritize latest live news at top + live web results right below
+    addItems(bingNews.slice(0, 3));
+    addItems(bingWeb);
+    addItems(gNews.slice(0, 3));
+    addItems(bingNews.slice(3));
+  } else {
+    addItems(bingWeb);
+    addItems(bingNews.slice(0, 2));
   }
 
-  // 2. Instant Answer summary + related topics from DuckDuckGo JSON API
-  try {
-    const iaController = new AbortController();
-    const iaTimer = setTimeout(() => iaController.abort(), 4500);
-    const iaRes = await fetch(
-      `https://api.duckduckgo.com/?q=${encodeURIComponent(rawQuery)}&format=json&no_html=1&skip_disambig=1`,
-      {
-        headers: { Accept: 'application/json' },
-        signal: iaController.signal,
-      }
-    );
-    clearTimeout(iaTimer);
-
-    if (iaRes.ok) {
-      const ia = (await iaRes.json()) as {
-        AbstractText?: string;
-        AbstractURL?: string;
-        Heading?: string;
-        RelatedTopics?: Array<{ Text?: string; FirstURL?: string }>;
-      };
-      if (ia.AbstractText && ia.AbstractText.trim()) {
-        overview = ia.AbstractText.trim();
-        if (ia.AbstractURL && isSafePublicHttpUrl(ia.AbstractURL) && !seenUrls.has(ia.AbstractURL)) {
-          seenUrls.add(ia.AbstractURL);
-          results.unshift({
-            title: ia.Heading || rawQuery,
-            url: ia.AbstractURL,
-            domain: extractDomain(ia.AbstractURL),
-            snippet: ia.AbstractText.trim(),
-          });
-        }
-      }
-      if (Array.isArray(ia.RelatedTopics)) {
-        for (const topic of ia.RelatedTopics.slice(0, 4)) {
-          if (topic.Text) {
-            const label = topic.Text.split(' - ')[0].trim();
-            if (label && label.length <= 60) relatedQueries.push(label);
-          }
-        }
-      }
-    }
-  } catch {
-    // non-fatal
-  }
-
-  // 3. Wikipedia OpenSearch supplement if fewer than 3 results came back
-  if (results.length < 3) {
+  // Last-resort Wikipedia supplement only if fewer than 3 live results came back
+  if (merged.length < 3) {
     try {
-      const wikiController = new AbortController();
-      const wikiTimer = setTimeout(() => wikiController.abort(), 4500);
       const wikiRes = await fetch(
         `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(rawQuery)}&limit=5&namespace=0&format=json`,
-        { signal: wikiController.signal }
+        { headers: BROWSER_HEADERS }
       );
-      clearTimeout(wikiTimer);
       if (wikiRes.ok) {
         const data = (await wikiRes.json()) as [string, string[], string[], string[]];
         const titles = Array.isArray(data?.[1]) ? data[1] : [];
@@ -288,14 +309,15 @@ async function fetchLiveWebSearchFallback(
         const urls = Array.isArray(data?.[3]) ? data[3] : [];
         titles.forEach((title, i) => {
           const url = urls[i];
-          if (url && isSafePublicHttpUrl(url) && !seenUrls.has(url)) {
-            seenUrls.add(url);
-            results.push({
-              title,
-              url,
-              domain: 'en.wikipedia.org',
-              snippet: descs[i] || `Wikipedia article about ${title}.`,
-            });
+          if (url && isSafePublicHttpUrl(url)) {
+            addItems([
+              {
+                title,
+                url,
+                domain: 'en.wikipedia.org',
+                snippet: descs[i] || `Wikipedia article about ${title}.`,
+              },
+            ]);
           }
         });
       }
@@ -304,81 +326,23 @@ async function fetchLiveWebSearchFallback(
     }
   }
 
-  return {
-    overview,
-    results: results.slice(0, 10),
-    relatedQueries: relatedQueries.slice(0, 5),
-  };
-}
-
-async function fetchSafeWebPageFallback(
-  rawUrl: string,
-  fallbackTitle: string
-): Promise<PagePayload> {
-  let currentUrl = rawUrl;
-  let finalRes: Response | null = null;
-
-  for (let hop = 0; hop < 4; hop++) {
-    if (!isSafePublicHttpUrl(currentUrl)) {
-      throw new Error('Blocked unsafe redirect target.');
+  // Extract clean Google autocomplete related queries
+  const relatedQueries: string[] = [];
+  if (Array.isArray(suggestRes) && Array.isArray(suggestRes[1])) {
+    for (const item of suggestRes[1]) {
+      if (
+        typeof item === 'string' &&
+        item.trim().toLowerCase() !== rawQuery.toLowerCase() &&
+        relatedQueries.length < 5
+      ) {
+        relatedQueries.push(item.trim());
+      }
     }
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
-    const res = await fetch(currentUrl, {
-      redirect: 'manual',
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-        Accept: 'text/html,text/plain;q=0.9,*/*;q=0.5',
-      },
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-
-    if (res.status >= 300 && res.status < 400) {
-      const location = res.headers.get('location');
-      if (!location) break;
-      currentUrl = new URL(location, currentUrl).toString();
-      continue;
-    }
-
-    finalRes = res;
-    break;
   }
-
-  if (!finalRes || !finalRes.ok) {
-    throw new Error('Unable to fetch webpage content.');
-  }
-
-  const contentType = (finalRes.headers.get('content-type') || '').toLowerCase();
-  if (!contentType.includes('text/html') && !contentType.includes('text/plain')) {
-    throw new Error('This link points to a non-text file.');
-  }
-
-  const rawText = (await finalRes.text()).slice(0, 400_000);
-  const titleMatch = rawText.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  const pageTitle = titleMatch ? stripTagsToText(titleMatch[1]) : fallbackTitle || extractDomain(currentUrl);
-
-  const cleanedHtml = rawText
-    .replace(/<(script|style|noscript|svg|iframe|nav|footer|header)[^>]*>[\s\S]*?<\/\1>/gi, ' ')
-    .replace(/<\/(p|div|h1|h2|h3|h4|li|section|article|br)>/gi, '\n');
-
-  const paragraphs = cleanedHtml
-    .split('\n')
-    .map((chunk) => stripTagsToText(chunk))
-    .filter((line) => line.length >= 30)
-    .slice(0, 28);
-
-  const content =
-    paragraphs.length > 0
-      ? paragraphs.join('\n\n')
-      : 'Readable summary was limited on this page. Switch to "Live Web Frame" above to view the site directly.';
 
   return {
-    url: currentUrl,
-    domain: extractDomain(currentUrl),
-    title: pageTitle || fallbackTitle || extractDomain(currentUrl),
-    content,
+    results: merged.slice(0, 10),
+    relatedQueries,
   };
 }
 
@@ -387,26 +351,34 @@ async function runGeminiSearch(
   rawQuery: string,
   tab: string
 ): Promise<SearchPayload> {
+  const todayStr = new Date().toLocaleDateString('en-US', {
+    weekday: 'long',
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+  });
+
   const tabHint =
     tab === 'news'
-      ? 'Focus on the latest news, recent updates, and current headlines.'
+      ? 'Focus on the latest breaking news, recent updates, and current headlines as of today.'
       : tab === 'videos'
-        ? 'Focus on popular videos, tutorials, and media coverage.'
+        ? 'Focus on popular recent videos, tutorials, and media coverage.'
         : tab === 'shopping'
-          ? 'Focus on products, pricing, key specs, and where to buy.'
-          : 'Provide a clear, accurate Google Search overview and relevant information.';
+          ? 'Focus on current products, latest pricing, key specs, and where to buy.'
+          : 'Provide a clear, up-to-date Google Search overview with the latest current facts.';
 
-  const prompt = `Search query: "${rawQuery}"
+  const prompt = `Today's date is ${todayStr}.
+Search query: "${rawQuery}"
 ${tabHint}
 
 Instructions:
-1. Give a crisp, helpful, well-structured Google AI Overview (2 to 4 short paragraphs or bullet points, plain readable text without raw HTML).
-2. If the query is a company, brand, website, person, place, or technical topic, clearly explain what it is, what services/products it offers, location or official website if known, and key facts found via Google Search.
+1. Always use live Google Search to fetch the most recent, up-to-date information available right now.
+2. Give a crisp, helpful, well-structured Google Overview (2 to 3 short paragraphs or bullet points, plain readable text without raw HTML).
 3. Match the language of the user's query (English or Hindi).`;
 
   const modelAttempts: Array<{ model: string; thinkingLevel?: ThinkingLevel }> = [
-    { model: 'gemini-3.1-flash-lite' },
     { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+    { model: 'gemini-3.1-flash-lite' },
   ];
 
   let lastErr: unknown = null;
@@ -449,6 +421,8 @@ Instructions:
         const uri = chunk.web?.uri;
         const title = chunk.web?.title;
         if (!uri || !isSafePublicHttpUrl(uri) || seenUrls.has(uri)) return;
+        // Skip opaque Vertex redirect URLs if we already get clean real publisher URLs
+        if (uri.includes('vertexaisearch.cloud.google.com')) return;
         seenUrls.add(uri);
         const domain = extractDomain(uri);
         results.push({
@@ -457,7 +431,7 @@ Instructions:
           domain,
           snippet:
             snippetMap.get(index) ||
-            `View live web information from ${domain} related to "${rawQuery}".`,
+            `Live web information from ${domain} related to "${rawQuery}".`,
         });
       });
 
@@ -482,10 +456,11 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '256kb' }));
 
-  // Live Google Search Endpoint (Gemini Search Grounding + Resilient Live Web Search Fallback)
+  // Live Google Search Endpoint (Real-Time Web & News Search + Gemini Grounded Overview)
   app.post('/api/search', async (req, res) => {
     try {
       const rawQuery = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+      const forceRefresh = Boolean(req.body?.forceRefresh);
       const allowedTabs = new Set(['all', 'news', 'videos', 'shopping']);
       const tab =
         typeof req.body?.tab === 'string' && allowedTabs.has(req.body.tab) ? req.body.tab : 'all';
@@ -496,49 +471,60 @@ async function startServer() {
       }
 
       const cacheKey = `${tab}::${rawQuery.toLowerCase()}`;
-      const cached = getCached(searchServerCache, cacheKey);
-      if (cached) {
-        res.json(cached);
-        return;
-      }
-
-      const ai = getGeminiClient();
-      let geminiQuotaHit = false;
-
-      if (ai) {
-        try {
-          const payload = await runGeminiSearch(ai, rawQuery, tab);
-          setCached(searchServerCache, cacheKey, payload);
-          res.json(payload);
+      if (!forceRefresh) {
+        const cached = getCached(searchServerCache, cacheKey);
+        if (cached) {
+          res.json(cached);
           return;
-        } catch (err) {
-          geminiQuotaHit = isQuotaError(err);
-          console.error('Gemini search attempt failed, switching to live web search:', err);
         }
       }
 
-      // Live web search fallback so Chrome Search stays smooth and functional even on 429 quota limits
-      const fallback = await fetchLiveWebSearchFallback(rawQuery, tab);
-      if (fallback.results.length > 0 || fallback.overview) {
+      const ai = getGeminiClient();
+
+      // Run real-time live web search and Gemini Google Search grounding concurrently
+      const [liveWeb, geminiResult] = await Promise.all([
+        fetchLiveRealTimeWebSearch(rawQuery, tab),
+        ai
+          ? runGeminiSearch(ai, rawQuery, tab).catch((err) => {
+              console.error('Gemini search skipped:', err instanceof Error ? err.message : err);
+              return null;
+            })
+          : Promise.resolve(null),
+      ]);
+
+      // Merge direct live web results with any clean Gemini grounded URLs
+      const mergedResults: SearchSource[] = [];
+      const seenUrls = new Set<string>();
+      const pushUnique = (list: SearchSource[]) => {
+        for (const item of list) {
+          const norm = item.url.replace(/\/$/, '').toLowerCase();
+          if (seenUrls.has(norm)) continue;
+          seenUrls.add(norm);
+          mergedResults.push(item);
+        }
+      };
+
+      pushUnique(liveWeb.results);
+      if (geminiResult?.results?.length) {
+        pushUnique(geminiResult.results);
+      }
+
+      const relatedQueries =
+        liveWeb.relatedQueries.length > 0
+          ? liveWeb.relatedQueries
+          : geminiResult?.relatedQueries || [];
+
+      const overview = geminiResult?.overview || '';
+
+      if (mergedResults.length > 0 || overview) {
         const payload: SearchPayload = {
           query: rawQuery,
-          overview: fallback.overview,
-          results: fallback.results,
-          relatedQueries: fallback.relatedQueries,
-          notice: geminiQuotaHit
-            ? 'Live web results loaded. AI Overview is temporarily paused because the Gemini API quota limit was reached (you can add a billing-enabled key in Settings > Secrets).'
-            : undefined,
+          overview,
+          results: mergedResults.slice(0, 10),
+          relatedQueries: relatedQueries.slice(0, 5),
         };
         setCached(searchServerCache, cacheKey, payload);
         res.json(payload);
-        return;
-      }
-
-      if (geminiQuotaHit) {
-        res.status(429).json({
-          error:
-            'Gemini API quota exceeded. You can select a billing-enabled API key in Settings > Secrets or try again shortly.',
-        });
         return;
       }
 
@@ -548,78 +534,6 @@ async function startServer() {
     } catch (err: unknown) {
       console.error('Search endpoint error:', err);
       res.status(502).json({ error: 'Unable to fetch search results right now. Please try again.' });
-    }
-  });
-
-  // Safe Webpage Reader View Endpoint (Gemini URL Context + Safe Public Reader Fallback)
-  app.post('/api/page', async (req, res) => {
-    try {
-      const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
-      const fallbackTitle =
-        typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 180) : '';
-
-      if (!rawUrl || rawUrl.length > 1000 || !isSafePublicHttpUrl(rawUrl)) {
-        res.status(400).json({ error: 'Invalid or unsupported web URL.' });
-        return;
-      }
-
-      const cached = getCached(pageServerCache, rawUrl);
-      if (cached) {
-        res.json(cached);
-        return;
-      }
-
-      const ai = getGeminiClient();
-      let geminiQuotaHit = false;
-
-      if (ai) {
-        const modelAttempts: Array<{ model: string; thinkingLevel?: ThinkingLevel }> = [
-          { model: 'gemini-3.1-flash-lite' },
-          { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
-        ];
-        for (const attempt of modelAttempts) {
-          try {
-            const response = await ai.models.generateContent({
-              model: attempt.model,
-              contents: `Visit and summarize the main content of this webpage clearly as a clean desktop browser Reader View article: ${rawUrl}${fallbackTitle ? ` (Title: ${fallbackTitle})` : ''}. Include the page title, key sections, services/details, and important takeaways in clean plain text paragraphs and bullet points.`,
-              config: {
-                tools: [{ urlContext: {} }, { googleSearch: {} }],
-                ...(attempt.thinkingLevel
-                  ? { thinkingConfig: { thinkingLevel: attempt.thinkingLevel } }
-                  : {}),
-              },
-            });
-
-            const domain = extractDomain(rawUrl);
-            const payload: PagePayload = {
-              url: rawUrl,
-              domain,
-              title: fallbackTitle || domain,
-              content: (response.text || 'Unable to extract readable text for this page.').trim(),
-            };
-            setCached(pageServerCache, rawUrl, payload);
-            res.json(payload);
-            return;
-          } catch (err) {
-            geminiQuotaHit = isQuotaError(err);
-            if (!geminiQuotaHit) break;
-          }
-        }
-      }
-
-      // Safe public webpage Reader View fallback
-      const fallbackPage = await fetchSafeWebPageFallback(rawUrl, fallbackTitle);
-      if (geminiQuotaHit) {
-        fallbackPage.notice =
-          'Loaded direct Reader View (AI summary paused due to Gemini API quota).';
-      }
-      setCached(pageServerCache, rawUrl, fallbackPage);
-      res.json(fallbackPage);
-    } catch (err: unknown) {
-      console.error('Page reader endpoint error:', err);
-      res.status(502).json({
-        error: 'Unable to load this webpage in Reader View. Try switching to Live Web Frame.',
-      });
     }
   });
 
